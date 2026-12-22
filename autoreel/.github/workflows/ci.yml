@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: shared-orchestrator
+            workdir: .
+            install: pip install -r orchestrator/requirements.txt -r requirements-dev.txt
+          - name: creator
+            workdir: creator
+            install: pip install -r creator/requirements.txt -r requirements-dev.txt
+          - name: tester
+            workdir: tester
+            install: pip install -r tester/requirements.txt -r requirements-dev.txt
+          - name: gatherer
+            workdir: gatherer
+            install: pip install -r gatherer/requirements.txt -r requirements-dev.txt
+          - name: publisher
+            workdir: publisher
+            install: pip install -r publisher/requirements.txt -r requirements-dev.txt
+          - name: analytics
+            workdir: analytics
+            install: pip install -r analytics/requirements.txt -r requirements-dev.txt
+    name: backend / ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          ${{ matrix.install }}
+      - name: Run tests
+        working-directory: ${{ matrix.workdir }}
+        run: python -m pytest
+
+  migrations:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r orchestrator/requirements.txt -r requirements-dev.txt
+      - name: Upgrade, inspect and downgrade SQLite schema
+        env:
+          DATABASE_URL: sqlite:///./ci-migrations.db
+        run: |
+          alembic -c infra/migrations/alembic.ini upgrade head
+          alembic -c infra/migrations/alembic.ini current
+          alembic -c infra/migrations/alembic.ini downgrade base
+
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm audit --audit-level=high
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose config -q
+
+  docker-smoke:
+    # Builds the two critical images so Dockerfile breakage is caught even
+    # though the development environment may not have Docker.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f orchestrator/Dockerfile -t autoreel-orchestrator:ci .
+      - run: docker build -f dashboard/Dockerfile -t autoreel-dashboard:ci dashboard

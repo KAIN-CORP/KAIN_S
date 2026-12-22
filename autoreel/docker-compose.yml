@@ -1,0 +1,242 @@
+name: autoreel
+
+# Shared environment for every agent container. Values from .env still provide
+# JWT_SECRET, AUTOREEL_MASTER_KEY, CORS_ORIGINS, S3 credentials, etc.
+x-agent-environment: &agent-environment
+  DATABASE_URL: postgresql+psycopg://autoreel:autoreel@postgres:5432/autoreel
+  REDIS_URL: redis://redis:6379/0
+  HANDOFF_DIR: /app/handoff
+  STORAGE_BACKEND: local
+  REQUIRE_SERVICE_AUTH: "true"
+
+x-agent-volumes: &agent-volumes
+  - handoff_data:/app/handoff
+
+x-agent-depends: &agent-depends
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+x-gatherer-build: &gatherer-build
+  context: .
+  dockerfile: gatherer/Dockerfile
+
+x-creator-build: &creator-build
+  context: .
+  dockerfile: creator/Dockerfile
+
+x-tester-build: &tester-build
+  context: .
+  dockerfile: tester/Dockerfile
+
+x-publisher-build: &publisher-build
+  context: .
+  dockerfile: publisher/Dockerfile
+
+x-analytics-build: &analytics-build
+  context: .
+  dockerfile: analytics/Dockerfile
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: autoreel
+      POSTGRES_PASSWORD: autoreel
+      POSTGRES_DB: autoreel
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U autoreel -d autoreel"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+
+  # ---------------------------------------------------------------- core API
+  orchestrator:
+    build:
+      context: .
+      dockerfile: orchestrator/Dockerfile
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    ports:
+      - "8000:8000"
+    depends_on: *agent-depends
+    command: >
+      sh -c "alembic -c /app/infra/migrations/alembic.ini upgrade head &&
+             python -m app.seed &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  orchestrator-worker:
+    build:
+      context: .
+      dockerfile: orchestrator/Dockerfile
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    command: celery -A app.celery_app.celery worker --loglevel=INFO --concurrency=2
+
+  orchestrator-beat:
+    build:
+      context: .
+      dockerfile: orchestrator/Dockerfile
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    command: celery -A app.celery_app.celery beat --loglevel=INFO
+
+  # ---------------------------------------------------------------- gatherer
+  gatherer-api:
+    build: *gatherer-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    ports:
+      - "8002:8000"
+
+  gatherer-worker:
+    build: *gatherer-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    command: celery -A app.worker.celery worker --loglevel=INFO --concurrency=2
+
+  # ----------------------------------------------------------------- creator
+  creator-api:
+    build: *creator-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    ports:
+      - "8005:8000"
+
+  creator-worker:
+    build: *creator-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    command: celery -A app.worker.celery worker --loglevel=INFO --concurrency=1
+
+  # ------------------------------------------------------------------ tester
+  tester-api:
+    build: *tester-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    ports:
+      - "8001:8000"
+
+  tester-worker:
+    build: *tester-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    command: celery -A app.worker.celery worker --loglevel=INFO --concurrency=2
+
+  # --------------------------------------------------------------- publisher
+  publisher-api:
+    build: *publisher-build
+    env_file: .env
+    environment:
+      <<: *agent-environment
+      PUBLISHER_PROFILES_DIR: /app/publisher/profiles
+      PUBLISHER_LIVE_MODE: "false"
+      PUBLISHER_DAILY_POST_CAP: "1"
+      PUBLISHER_MIN_GAP_MINUTES: "120"
+    volumes:
+      - handoff_data:/app/handoff
+      - publisher_profiles:/app/publisher/profiles
+    depends_on: *agent-depends
+    ports:
+      - "8003:8010"
+
+  publisher-worker:
+    build: *publisher-build
+    env_file: .env
+    environment:
+      <<: *agent-environment
+      PUBLISHER_PROFILES_DIR: /app/publisher/profiles
+      PUBLISHER_LIVE_MODE: "false"
+      PUBLISHER_DAILY_POST_CAP: "1"
+      PUBLISHER_MIN_GAP_MINUTES: "120"
+    volumes:
+      - handoff_data:/app/handoff
+      - publisher_profiles:/app/publisher/profiles
+    depends_on: *agent-depends
+    command: celery -A app.worker.celery worker --loglevel=INFO --concurrency=1
+
+  # --------------------------------------------------------------- analytics
+  analytics-api:
+    build: *analytics-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    ports:
+      - "8004:8000"
+
+  analytics-worker:
+    build: *analytics-build
+    env_file: .env
+    environment: *agent-environment
+    volumes: *agent-volumes
+    depends_on: *agent-depends
+    command: celery -A app.worker.celery worker --loglevel=INFO --concurrency=2
+
+  # --------------------------------------------------------------- dashboard
+  dashboard:
+    build:
+      context: ./dashboard
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+        NEXT_PUBLIC_TESTER_API_URL: http://localhost:8001
+        NEXT_PUBLIC_ANALYTICS_API_URL: http://localhost:8004
+    ports:
+      - "3000:3000"
+    depends_on:
+      - orchestrator
+
+volumes:
+  postgres_data:
+  minio_data:
+  handoff_data:
+  publisher_profiles:

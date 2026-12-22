@@ -1,0 +1,3 @@
+# Extra tooling for tests and local development (install on top of a service's requirements)
+pytest>=8.2,<9
+httpx>=0.27,<1
